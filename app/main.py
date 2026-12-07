@@ -5,18 +5,25 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from prometheus_fastapi_instrumentator import Instrumentator
 from sse_starlette.sse import EventSourceResponse
 
 from app.agent.assistant import Assistant
 from app.config import Settings, get_settings
 from app.errors import AppError
+from app.observability import APP_ERRORS
 from app.rag.loaders import count_supported_files
 from app.rag.retriever import RetrievalService
 from app.rag.vectorstore import VectorStore
@@ -62,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_: Request, exc: AppError) -> JSONResponse:
+        APP_ERRORS.labels(exc.code).inc()
         return JSONResponse(
             status_code=exc.status_code,
             content={"error": exc.code, "message": exc.message, "detail": exc.detail},
@@ -160,6 +168,18 @@ def _register_metrics(app: FastAPI) -> None:
         app,
         include_in_schema=False,
     )
+    if not isinstance(trace.get_tracer_provider(), TracerProvider):
+        provider = TracerProvider()
+        provider.add_span_processor(
+            BatchSpanProcessor(
+                OTLPSpanExporter(
+                    endpoint=os.getenv("OTLP_ENDPOINT", "http://jaeger:4317"),
+                    insecure=True,
+                )
+            )
+        )
+        trace.set_tracer_provider(provider)
+    FastAPIInstrumentor.instrument_app(app)
 
 
 def _get_assistant(request: Request) -> Assistant:

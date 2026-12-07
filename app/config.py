@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     # --- Gemini (answer generation through Google ADK) -------------------
     google_api_key: SecretStr | None = Field(default=None, validation_alias="GOOGLE_API_KEY")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", validation_alias="GEMINI_MODEL")
+    gemini_input_usd_per_mtok: float = Field(default=0.0, validation_alias="GEMINI_INPUT_USD_PER_MTOK")
+    gemini_output_usd_per_mtok: float = Field(default=0.0, validation_alias="GEMINI_OUTPUT_USD_PER_MTOK")
 
     # --- NVIDIA NIM (embeddings only) ------------------------------------
     nvidia_api_key: SecretStr | None = Field(default=None, validation_alias="NVIDIA_API_KEY")

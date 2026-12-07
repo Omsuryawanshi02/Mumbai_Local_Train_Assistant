@@ -18,6 +18,7 @@ from google.genai import types
 from app.agent.prompts import SYSTEM_INSTRUCTION
 from app.config import Settings
 from app.errors import MissingCredentialError, UpstreamServiceError
+from app.observability import LLM_LATENCY, record_usage
 from app.rag.retriever import (
     RetrievalService,
     dedupe_sources,
@@ -115,17 +116,19 @@ class Assistant:
 
         try:
             content = types.Content(role="user", parts=[types.Part(text=message)])
-            async for event in runner.run_async(
-                user_id=USER_ID,
-                session_id=sid,
-                new_message=content,
-            ):
-                _raise_on_event_error(event)
-                collected.extend(_sources_from_event(event))
-                if event.is_final_response():
-                    text = _event_text(event)
-                    if text:
-                        texts.append(text)
+            with LLM_LATENCY.labels(self.settings.gemini_model).time():
+                async for event in runner.run_async(
+                    user_id=USER_ID,
+                    session_id=sid,
+                    new_message=content,
+                ):
+                    _raise_on_event_error(event)
+                    self._record_usage(event)
+                    collected.extend(_sources_from_event(event))
+                    if event.is_final_response():
+                        text = _event_text(event)
+                        if text:
+                            texts.append(text)
         finally:
             reset_request_top_k(token)
 
@@ -173,6 +176,7 @@ class Assistant:
                 run_config=config,
             ):
                 _raise_on_event_error(event)
+                self._record_usage(event)
                 collected.extend(_sources_from_event(event))
 
                 if event.partial:
@@ -202,6 +206,14 @@ class Assistant:
             "sources": [source.model_dump() for source in dedupe_sources(collected)],
         }
         yield {"type": "done", "session_id": sid}
+
+    def _record_usage(self, event: Any) -> None:
+        record_usage(
+            event,
+            self.settings.gemini_model,
+            self.settings.gemini_input_usd_per_mtok,
+            self.settings.gemini_output_usd_per_mtok,
+        )
 
     async def aclose(self) -> None:
         self._runner = None
