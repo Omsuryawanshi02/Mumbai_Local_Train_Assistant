@@ -8,15 +8,18 @@ pipeline {
     }
 
     environment {
-        IMAGE_NAME = 'mumbai-local-assistant'
+        IMAGE_NAME  = 'mumbai-local-assistant'
+        PYTHON_EXE  = 'C:\\Python312\\python.exe'
     }
 
     stages {
         stage('Test') {
             steps {
                 bat '''
-                    py -3.12 -m venv .venv
+                    "%PYTHON_EXE%" -m venv .venv
+                    if errorlevel 1 exit /b 1
                     .venv\\Scripts\\python.exe -m pip install -q -r requirements.txt -r requirements-dev.txt
+                    if errorlevel 1 exit /b 1
                     .venv\\Scripts\\python.exe -m pytest -q --junitxml=test-results.xml
                 '''
             }
