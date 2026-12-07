@@ -13,23 +13,18 @@ pipeline {
 
     stages {
         stage('Test') {
-            agent {
-                docker {
-                    image 'python:3.12-slim'
-                    reuseNode true
-                }
-            }
             steps {
-                sh '''
-                    python -m pip install -q -r requirements.txt -r requirements-dev.txt
-                    python -m pytest -q --junitxml=test-results.xml
+                bat '''
+                    py -3.12 -m venv .venv
+                    .venv\\Scripts\\python.exe -m pip install -q -r requirements.txt -r requirements-dev.txt
+                    .venv\\Scripts\\python.exe -m pytest -q --junitxml=test-results.xml
                 '''
             }
         }
 
         stage('Build Image') {
             steps {
-                sh "docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} -t ${IMAGE_NAME}:latest ."
+                bat "docker build -t ${IMAGE_NAME}:%BUILD_NUMBER% -t ${IMAGE_NAME}:latest ."
             }
         }
 
@@ -37,8 +32,8 @@ pipeline {
             when { branch 'main' }
             steps {
                 withCredentials([file(credentialsId: 'mumbai-env-file', variable: 'ENV_FILE')]) {
-                    sh 'cp "$ENV_FILE" .env'
-                    sh 'docker compose up -d --build'
+                    bat 'copy /Y "%ENV_FILE%" .env'
+                    bat 'docker compose up -d --build'
                 }
             }
         }
