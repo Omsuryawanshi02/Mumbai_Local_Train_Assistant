@@ -22,7 +22,7 @@ pipeline {
             steps {
                 sh '''
                     python -m pip install -q -r requirements.txt -r requirements-dev.txt
-                    python -m pytest -q
+                    python -m pytest -q --junitxml=test-results.xml
                 '''
             }
         }
@@ -46,7 +46,8 @@ pipeline {
 
     post {
         always {
-            cleanWs()   // removes the copied .env from the workspace
+            junit allowEmptyResults: true, testResults: 'test-results.xml'
+            cleanWs()
         }
     }
 }
