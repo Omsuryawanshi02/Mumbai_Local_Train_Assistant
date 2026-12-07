@@ -3,6 +3,8 @@ services:
     build: .
     env_file:
       - .env # GOOGLE_API_KEY, NVIDIA_API_KEY, PINECONE_API_KEY
+    environment:
+      - OTLP_TRACES_ENDPOINT=http://jaeger:4318/v1/traces
     ports:
       - "8000:8000"
     restart: unless-stopped
@@ -28,4 +30,4 @@ services:
     image: jaegertracing/all-in-one
     environment:
       - COLLECTOR_OTLP_ENABLED=true
-    ports: [ "16686:16686", "4317:4317" ]
+    ports: ["16686:16686", "4318:4318"]
