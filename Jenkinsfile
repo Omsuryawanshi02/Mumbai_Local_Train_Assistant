@@ -44,7 +44,29 @@ pipeline {
 
         stage('Build Image') {
             steps {
-                bat "docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} -t ${IMAGE_NAME}:latest ."
+                script {
+                    // Checked in order: Jenkins global DOCKER_EXE, then Docker Desktop install folders.
+                    def candidates = []
+                    if (env.DOCKER_EXE) {
+                        candidates << env.DOCKER_EXE
+                    }
+                    candidates << 'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe'
+                    candidates << 'C:\\Users\\om\\AppData\\Local\\Programs\\DockerDesktop\\resources\\bin\\docker.exe'
+
+                    def docker = null
+                    for (p in candidates) {
+                        if (fileExists(p)) {
+                            docker = p
+                            break
+                        }
+                    }
+                    if (docker == null) {
+                        error 'docker.exe not found. Start Docker Desktop, or set DOCKER_EXE in Manage Jenkins > System > Global properties.'
+                    }
+                    env.DOCKER_BIN = docker
+                    echo "Using Docker: ${env.DOCKER_BIN}"
+                }
+                bat "\"${env.DOCKER_BIN}\" build -t ${IMAGE_NAME}:%BUILD_NUMBER% -t ${IMAGE_NAME}:latest ."
             }
         }
 
@@ -53,7 +75,7 @@ pipeline {
             steps {
                 withCredentials([file(credentialsId: 'mumbai-env-file', variable: 'ENV_FILE')]) {
                     bat 'copy /Y "%ENV_FILE%" .env'
-                    bat 'docker compose up -d --build'
+                    bat "\"${env.DOCKER_BIN}\" compose up -d --build"
                 }
             }
         }
