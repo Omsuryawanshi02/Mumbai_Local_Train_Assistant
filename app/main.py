@@ -11,6 +11,7 @@ from typing import AsyncIterator
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+from prometheus_fastapi_instrumentator import Instrumentator
 from sse_starlette.sse import EventSourceResponse
 
 from app.agent.assistant import Assistant
@@ -23,8 +24,12 @@ from app.schemas import ChatRequest, ChatResponse, HealthResponse, IndexInfo
 
 logger = logging.getLogger(__name__)
 
+HEALTH_PROBE_ATTEMPTS = 2
+HEALTH_PROBE_TIMEOUT_SECONDS = 10.0
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
     settings = settings or get_settings()
 
     @asynccontextmanager
@@ -47,6 +52,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    _register_exception_handlers(app)
+    _register_routes(app, settings)
+    _register_metrics(app)
+
+    return app
+
+
+def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_: Request, exc: AppError) -> JSONResponse:
         return JSONResponse(
@@ -54,15 +67,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             content={"error": exc.code, "message": exc.message, "detail": exc.detail},
         )
 
-    def get_assistant(request: Request) -> Assistant:
-        return request.app.state.assistant
 
+def _register_routes(app: FastAPI, settings: Settings) -> None:
     # ------------------------------------------------------------------ UI
-
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
         if not settings.web_index.exists():
-            raise AppError("Chat UI is missing from the deployment.", detail=str(settings.web_index))
+            raise AppError(
+                "Chat UI is missing from the deployment.",
+                detail=str(settings.web_index),
+            )
         return FileResponse(settings.web_index, media_type="text/html")
 
     @app.get("/favicon.ico", include_in_schema=False)
@@ -70,32 +84,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(status_code=204)
 
     # -------------------------------------------------------------- health
-
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
-        missing = []
-        if not settings.google_api_key:
-            missing.append("GOOGLE_API_KEY")
-        if not settings.nvidia_api_key:
-            missing.append("NVIDIA_API_KEY")
-        if not settings.pinecone_api_key:
-            missing.append("PINECONE_API_KEY")
-
-        index_info = IndexInfo(name=settings.pinecone_index_name)
-        if settings.pinecone_api_key:
-            # The first Pinecone call of a fresh process also builds the client,
-            # which can exceed a tight timeout. Retry once before reporting a
-            # problem.
-            for attempt in range(2):
-                try:
-                    index_info = await asyncio.wait_for(
-                        asyncio.to_thread(_probe_index, settings), timeout=10.0
-                    )
-                    break
-                except Exception as exc:
-                    logger.warning("Health index probe failed (attempt %d): %s", attempt + 1, exc)
-                    index_info = IndexInfo(name=settings.pinecone_index_name, ready=False)
-
+        missing = _missing_credentials(settings)
+        index_info = (
+            await _probe_index_with_retry(settings)
+            if settings.pinecone_api_key
+            else IndexInfo(name=settings.pinecone_index_name)
+        )
         knowledge_files = count_supported_files(settings.knowledge_path)
         healthy = not missing and index_info.ready and knowledge_files > 0
 
@@ -110,11 +106,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     # ---------------------------------------------------------------- chat
-
     @app.post("/chat", response_model=ChatResponse)
     async def chat(
         payload: ChatRequest,
-        assistant: Assistant = Depends(get_assistant),
+        assistant: Assistant = Depends(_get_assistant),
     ) -> ChatResponse:
         started = time.perf_counter()
         reply = await assistant.ask(
@@ -133,7 +128,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/chat/stream")
     async def chat_stream(
         payload: ChatRequest,
-        assistant: Assistant = Depends(get_assistant),
+        assistant: Assistant = Depends(_get_assistant),
     ) -> EventSourceResponse:
         async def events() -> AsyncIterator[dict[str, str]]:
             try:
@@ -142,33 +137,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     session_id=payload.session_id,
                     top_k=payload.top_k,
                 ):
-                    yield {"event": item["type"], "data": json.dumps(item, ensure_ascii=False)}
+                    yield {
+                        "event": item["type"],
+                        "data": json.dumps(item, ensure_ascii=False),
+                    }
             except AppError as exc:
-                yield {
-                    "event": "error",
-                    "data": json.dumps(
-                        {"type": "error", "code": exc.code, "message": exc.message},
-                        ensure_ascii=False,
-                    ),
-                }
+                yield _sse_error_event(exc.code, exc.message)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("Unhandled streaming error")
-                yield {
-                    "event": "error",
-                    "data": json.dumps(
-                        {
-                            "type": "error",
-                            "code": "internal_error",
-                            "message": "Something went wrong while answering. Please try again.",
-                        }
-                    ),
-                }
+                yield _sse_error_event(
+                    "internal_error",
+                    "Something went wrong while answering. Please try again.",
+                )
 
         return EventSourceResponse(events(), ping=15)
 
-    return app
+
+def _register_metrics(app: FastAPI) -> None:
+    Instrumentator(excluded_handlers=["/metrics", "/favicon.ico"]).instrument(app).expose(
+        app,
+        include_in_schema=False,
+    )
+
+
+def _get_assistant(request: Request) -> Assistant:
+    return request.app.state.assistant
+
+
+def _missing_credentials(settings: Settings) -> list[str]:
+    missing: list[str] = []
+    if not settings.google_api_key:
+        missing.append("GOOGLE_API_KEY")
+    if not settings.nvidia_api_key:
+        missing.append("NVIDIA_API_KEY")
+    if not settings.pinecone_api_key:
+        missing.append("PINECONE_API_KEY")
+    return missing
+
+
+async def _probe_index_with_retry(settings: Settings) -> IndexInfo:
+    # The first Pinecone call of a fresh process also builds the client,
+    # which can exceed a tight timeout. Retry once before reporting a problem.
+    index_info = IndexInfo(name=settings.pinecone_index_name, ready=False)
+    for attempt in range(HEALTH_PROBE_ATTEMPTS):
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_probe_index, settings),
+                timeout=HEALTH_PROBE_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning("Health index probe failed (attempt %d): %s", attempt + 1, exc)
+    return index_info
 
 
 def _probe_index(settings: Settings) -> IndexInfo:
@@ -183,6 +204,16 @@ def _probe_index(settings: Settings) -> IndexInfo:
         vector_count=vector_count,
         ready=True,
     )
+
+
+def _sse_error_event(code: str, message: str) -> dict[str, str]:
+    return {
+        "event": "error",
+        "data": json.dumps(
+            {"type": "error", "code": code, "message": message},
+            ensure_ascii=False,
+        ),
+    }
 
 
 app = create_app()

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import time
 from dataclasses import dataclass
 from typing import Any
+
+from prometheus_client import Counter, Histogram
 
 from app.config import Settings
 from app.rag.embeddings import NvidiaEmbedder
@@ -14,6 +17,15 @@ from app.schemas import Source
 
 MAX_TOP_K = 20
 SNIPPET_CHARS = 420
+
+RAG_SEARCHES = Counter("rag_searches_total", "Knowledge-base searches")
+RAG_EMPTY = Counter("rag_empty_searches_total", "Searches with no passage above MIN_SCORE")
+RAG_TOP_SCORE = Histogram(
+    "rag_top_score",
+    "Best cosine score per search",
+    buckets=[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+)
+RAG_STAGE = Histogram("rag_stage_seconds", "Latency per RAG stage", ["stage"])
 
 
 @dataclass(slots=True)
@@ -82,13 +94,18 @@ class RetrievalService:
         top_k: int | None = None,
         doc_type: str | None = None,
     ) -> list[RetrievedPassage]:
+        RAG_SEARCHES.inc()
         limit = _clamp_top_k(top_k or self.settings.top_k)
+
+        embed_started = time.perf_counter()
         vector = await self.embedder.embed_one(query, input_type="query")
+        RAG_STAGE.labels(stage="embed").observe(time.perf_counter() - embed_started)
 
         filter_query = None
         if doc_type and doc_type.strip().lower() not in {"", "any", "all"}:
             filter_query = {"doc_type": {"$eq": doc_type.strip().lower()}}
 
+        query_started = time.perf_counter()
         matches = await asyncio.to_thread(
             self.store.query,
             vector,
@@ -96,6 +113,7 @@ class RetrievalService:
             namespace=self.settings.pinecone_namespace,
             filter=filter_query,
         )
+        RAG_STAGE.labels(stage="pinecone").observe(time.perf_counter() - query_started)
 
         passages: list[RetrievedPassage] = []
         for match in matches:
@@ -114,6 +132,12 @@ class RetrievalService:
                     page=int(page) if isinstance(page, (int, float)) else None,
                 )
             )
+
+        if passages:
+            RAG_TOP_SCORE.observe(max(passage.score for passage in passages))
+        else:
+            RAG_EMPTY.inc()
+
         return passages
 
     async def aclose(self) -> None:
