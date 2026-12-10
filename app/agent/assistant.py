@@ -1,5 +1,4 @@
 """Google ADK agent wiring and async runner management."""
-
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +7,8 @@ import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
+
+from opentelemetry import trace
 
 from google.adk.agents.llm_agent import Agent
 from google.adk.agents.run_config import RunConfig, StreamingMode
@@ -28,6 +29,8 @@ from app.rag.retriever import (
     set_retrieval_service,
 )
 from app.schemas import Source
+
+tracer = trace.get_tracer(__name__)
 
 APP_NAME = "mumbai_local_assistant"
 USER_ID = "web-user"

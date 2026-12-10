@@ -11,3 +11,7 @@ pypdf==7.3.0
 sse-starlette==3.5.0
 prometheus-client
 prometheus-fastapi-instrumentator
+opentelemetry-api
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+opentelemetry-instrumentation-fastapi
